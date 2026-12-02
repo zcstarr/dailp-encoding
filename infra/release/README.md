@@ -15,9 +15,9 @@ test "$(aws sts get-caller-identity --query Account --output text)" = "${TF_VAR_
 
 If the approved state bucket does not exist yet, set `TF_VAR_state_bucket_name` and run `init`, `plan`, and a reviewed `apply` in [`infra/terraform/bootstrap`](../terraform/bootstrap). It uses local state; keep that state secure. Read the new bucket name with `terraform -chdir=infra/terraform/bootstrap output -raw state_bucket_name`.
 
-[The staging release config](staging-release-config.json) defines the S3 bucket, region, and state keys for both manual init and CI. Check that it points to the approved staging bucket and the existing keys. The roots share the bucket, not the state. Changing a value here does not migrate state. The release config also defines the API hostname shared by the app and release IAM; `staging.tfvars` sets app sizing.
+[The staging release config](staging-release-config.json) defines the S3 bucket, region, and `state_keys` for both manual init and CI. The map lists every staging root; the release IAM policies separately control which state files CI can access. Check that the config points to the approved staging bucket and the existing keys. The roots share the bucket, not the state. Changing a value here does not migrate state. The release config also defines the API hostname shared by the app and release IAM; `staging.tfvars` sets app sizing.
 
-From the repo root, initialize all four release roots or pass only the ones you need:
+From the repo root, initialize all four routine release roots or pass only the ones you need:
 
 ```bash
 bash infra/release/init-staging.sh foundation dns db_jobs app
@@ -43,9 +43,20 @@ dig +short NS staging.captainslog.website
 terraform -chdir=infra/terraform/dns output name_servers
 ```
 
+### One-time staging Cognito setup
+
+An AWS admin manages the staging user pool, browser app client, and `Editors` and `Contributors` groups in the [Cognito root](../terraform/cognito/main.tf). It uses separate state that the routine release roles do not read. Use the staging admin profile and `TF_VAR_account_id` from above.
+
+```bash
+bash infra/release/init-staging.sh cognito
+terraform -chdir=infra/terraform/cognito plan -input=false
+```
+
+On the first plan, expect four additions: the user pool, the browser app client, and the two groups. Review the plan before applying. Self-signup is disabled; manage individual test users outside Terraform and don't point the local emulator scripts at AWS.
+
 ### One-time IAM setup for GitHub Actions releases
 
-The [Release staging backend workflow](../../.github/workflows/release-staging.yml) is for routine releases to an existing staging deployment. Skip this section if you release manually. An AWS admin manages the GitHub OIDC provider and roles in the [`release-iam` root](../terraform/release-iam/main.tf), using the existing bucket and the separate `release_iam_state_key` in `staging-release-config.json`. The workflow uses these roles; it does not create them.
+The [Release staging backend workflow](../../.github/workflows/release-staging.yml) is for routine releases to an existing staging deployment. Skip this section if you release manually. An AWS admin manages the GitHub OIDC provider and roles in the [`release-iam` root](../terraform/release-iam/main.tf), using the existing bucket and the dedicated `state_keys.release_iam` key in `staging-release-config.json`. The workflow uses these roles; it does not create them.
 
 1. Verify that `github_repository` in [the staging release config](staging-release-config.json) names the repository running the workflow (currently `zcstarr/dailp-encoding`). From the repo root, with `jq` installed and `gh` authenticated, look up the OIDC subject prefix GitHub reports for that repository:
 
@@ -175,6 +186,8 @@ Apply registers the task revisions; it does not execute them. Run the jobs selec
 
 ## 4. Deploy GraphQL and run the smoke test
 
+GraphQL needs the staging Cognito pool and browser app client IDs. Read `user_pool_id` and `user_pool_client_id` from `terraform -chdir=infra/terraform/cognito output` using the staging admin profile. For CI, set them as repository Actions variables `STAGING_COGNITO_USER_POOL_ID` and `STAGING_COGNITO_CLIENT_ID`. For a manual plan, set `TF_VAR_cognito_user_pool_id` and `TF_VAR_cognito_client_id` instead. The release roles do not read Cognito state.
+
 Plan with the same release manifest. The app root uses the public DNS zone output for ACM validation and creates a private DNS alias for its internal ALB. Keep `STAGING_CLIENT_CIDRS` unset or `[]` unless approved clients already use CIDR-based access. The smoke task gets access through its own security group.
 
 ```bash
@@ -184,6 +197,9 @@ Plan with the same release manifest. The app root uses the public DNS zone outpu
   TF_VAR_public_dns_zone_id="$(terraform -chdir=infra/terraform/dns output -raw zone_id)"
   TF_VAR_image="$(jq -er '.graphql_image' "$manifest")"
   TF_VAR_smoke_image="$(jq -er '.smoke_image' "$manifest")"
+  : "${TF_VAR_cognito_user_pool_id:?Set the staging Cognito user pool ID}"
+  : "${TF_VAR_cognito_client_id:?Set the staging Cognito app client ID}"
+  export TF_VAR_cognito_user_pool_id TF_VAR_cognito_client_id
   TF_VAR_staging="$(jq -cn --arg account "${TF_VAR_account_id:?Set the expected staging account ID}" \
     --argjson cidrs "${STAGING_CLIENT_CIDRS:-[]}" '{account_id: $account, client_cidrs: $cidrs}')"
   export TF_VAR_foundation TF_VAR_public_dns_zone_id TF_VAR_image TF_VAR_smoke_image TF_VAR_staging
